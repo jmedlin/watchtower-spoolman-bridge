@@ -1,0 +1,7 @@
+services:
+  watchtower-spoolman-bridge:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "7912:7912"
