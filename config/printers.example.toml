@@ -1,0 +1,9 @@
+# Copy this file to config/printers.toml and list your printers. Git ignores the
+# copy. Restart the bridge after changing it.
+#
+# The name is what you type as the spool's location in Watchtower. The address is
+# the printer's Moonraker. Names with spaces need quotes.
+
+[printers]
+Trident = "http://192.0.2.20:7125"
+"Voron 0" = "http://192.0.2.21:7125"

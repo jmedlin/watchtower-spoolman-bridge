@@ -4,7 +4,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from bridge import PrinterSync, Watchtower, make_app, parse_printers
+from bridge import PRINTERS_FILE, PrinterSync, Watchtower, make_app, read_printers
 from test_bridge import FakeWatchtower, spool
 
 
@@ -187,12 +187,40 @@ async def test_runs_with_the_app_and_keeps_the_key_private(rig, aiohttp_client, 
     assert "Traceback" not in caplog.text
 
 
-def test_parse_printers():
-    assert parse_printers("") == {}
-    assert parse_printers(" Trident = http://192.0.2.20:7125/ , Mini 2=http://mini.local:7125,") == {
+def test_read_printers(tmp_path):
+    path = tmp_path / "printers.toml"
+    assert read_printers(path) == {}
+    path.write_text('[printers]\nTrident = "http://192.0.2.20:7125/"\n"Mini 2" = "http://mini.local:7125"\n')
+    assert read_printers(path) == {
         "Trident": "http://192.0.2.20:7125",
         "Mini 2": "http://mini.local:7125",
     }
-    for bad in ("Trident", "=http://a", "Trident=192.0.2.20:7125", "A=http://a,a =http://b"):
-        with pytest.raises(ValueError):
-            parse_printers(bad)
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        ('Trident = "http://a"', r"under a \[printers\] line"),
+        ('printers = "http://a"', r"under a \[printers\] line"),
+        ('[printers]\nTrident = "192.0.2.20:7125"', "'Trident' needs an address"),
+        ("[printers]\nTrident = 7125", "'Trident' needs an address"),
+        ('[printers]\n"" = "http://a"', "needs an address"),
+        ('[printers]\nA = "http://a"\na = "http://b"', "'a' is listed twice"),
+        ("[printers]\nTrident = http://a", "line 2"),
+    ],
+)
+def test_bad_printers_file(tmp_path, content, message):
+    path = tmp_path / "printers.toml"
+    path.write_text(content)
+    with pytest.raises(ValueError, match=message):
+        read_printers(path)
+
+
+def test_unreadable_printers_file(tmp_path):
+    with pytest.raises(ValueError, match="cannot be read"):
+        read_printers(tmp_path)
+
+
+def test_example_printers_file():
+    example = PRINTERS_FILE.with_name("printers.example.toml")
+    assert list(read_printers(example)) == ["Trident", "Voron 0"]

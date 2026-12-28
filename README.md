@@ -31,17 +31,23 @@ so link the slots again.
 
 ## Set the active spool from Watchtower
 
-Watchtower's API says that a spool is loaded, but not on which printer. The
-bridge can work that out if you put the printer's name in the spool's location.
-This is for printers that hold one spool, not for multi-spool systems.
+Assigning a spool to a printer in Watchtower is not enough for this, because its
+API leaves the printer out (see [below](#what-watchtowers-api-is-missing)). Until
+that changes, the bridge can go by the spool's location, if you set that to the
+printer's name. This is optional, and for printers that hold one spool, not for
+multi-spool systems.
 
-List the printers in `PRINTERS`, with the address of each one's Moonraker:
+Copy `config/printers.example.toml` to `config/printers.toml` and list each
+printer with the address of its Moonraker:
 
+```toml
+[printers]
+Trident = "http://192.0.2.20:7125"
+"Voron 0" = "http://192.0.2.21:7125"
 ```
-PRINTERS=Trident=http://192.0.2.20:7125,Switchwire=http://192.0.2.21:7125
-```
 
-Each of them must use this bridge as its Spoolman server. Then, in Watchtower:
+Restart the bridge after changing the file (`docker compose restart`). Each
+printer must use this bridge as its Spoolman server. Then, in Watchtower:
 
 - **To load a spool,** load it on the printer and set its location to the
   printer's name. Case and spacing do not matter. Within about 10 seconds it is
@@ -73,16 +79,29 @@ Spools marked empty or scrapped in Watchtower are treated as archived.
   Watchtower deducts filament for the prints it tracks, so passing it on would
   count those prints twice. If Watchtower does not track this printer, its spool
   weights will not go down as you print.
-- **Watchtower is not told which spool is loaded.** Its API has no way to set
-  that. Putting a spool in a slot in HelixScreen changes nothing in Watchtower,
-  so load the same spool there too, or it may deduct from the wrong one. The
-  other direction works, see above.
-- **Temperatures are not sent**, because Watchtower's API has none. HelixScreen
-  uses its own for the material.
+- **Watchtower is not told which spool is loaded.** Putting a spool in a slot in
+  HelixScreen changes nothing in Watchtower, so load the same spool there too, or
+  it may deduct from the wrong one.
+- **Temperatures are not sent.** HelixScreen uses its own for the material.
 - **NFC tags** stored in Watchtower are not looked up.
 
 The bridge has no password of its own. Anyone who can reach port 7912 can read
 the spool list, though not the API key, so keep it on your own network.
+
+## What Watchtower's API is missing
+
+Some of these limits come from Watchtower's public API. As of version 1.10.0:
+
+| Missing from the API | What it means here |
+| --- | --- |
+| **Which printer, tool or slot a spool is loaded on.** The web app shows it, but the API only gives the status `in_use` and the storage location. The printer's own entry does not name a spool either. | Assigning a spool in Watchtower cannot set the active spool by itself. The location has to name the printer. |
+| **A way to load or unload a spool.** | A spool picked in HelixScreen cannot be sent back to Watchtower. |
+| **Webhook events for spools.** The events only cover print jobs, printers, alarms, failure detection and shop orders. | The bridge has to keep asking for the spool list, so changes take a few seconds to show up. |
+| **Nozzle and bed temperatures.** | HelixScreen falls back to its own values for the material. |
+
+The first one matters most. With the printer and tool in the spool data, the
+bridge could follow Watchtower's assignments directly and the location step could
+go.
 
 ## Develop
 

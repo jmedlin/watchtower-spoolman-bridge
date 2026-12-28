@@ -16,8 +16,10 @@ import logging
 import math
 import os
 import time
+import tomllib
 import weakref
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -31,6 +33,7 @@ log = logging.getLogger("bridge")
 # HelixScreen keeps its tag pairings on the printer instead.
 SPOOLMAN_VERSION = "0.22.1"
 DB_TYPE = "watchtower"
+PRINTERS_FILE = Path(__file__).parent / "config" / "printers.toml"
 
 # Spoolman requires a density. PLA's is used when Watchtower has none.
 FALLBACK_DENSITY = 1.24
@@ -374,14 +377,22 @@ class PrinterSync:
         return answer["result"]
 
 
-def parse_printers(setting: str) -> dict[str, str]:
-    """Reads "Trident=http://192.0.2.20:7125, Switchwire=http://192.0.2.21:7125"."""
+def read_printers(path: Path) -> dict[str, str]:
+    """Reads the printers' names and Moonraker addresses. No file means none."""
+    try:
+        config = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except OSError as err:
+        raise ValueError(f"cannot be read ({err.strerror})") from err
+    table = config.pop("printers", {})
+    if config or not isinstance(table, dict):
+        raise ValueError("printers must be listed under a [printers] line")
     printers: dict[str, str] = {}
-    for entry in filter(None, (part.strip() for part in setting.split(","))):
-        name, _, url = (part.strip() for part in entry.partition("="))
-        parts = urlsplit(url)
-        if not name or parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise ValueError(f"{entry!r} is not in the form Name=http://address:7125")
+    for name, url in table.items():
+        parts = urlsplit(url if isinstance(url, str) else "")
+        if not place_key(name) or parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError(f'{name!r} needs an address such as "http://192.0.2.20:7125"')
         if place_key(name) in map(place_key, printers):
             raise ValueError(f"{name!r} is listed twice")
         printers[name] = url.rstrip("/")
@@ -595,9 +606,9 @@ def main() -> None:
     if not api_key:
         raise SystemExit("Set WATCHTOWER_API_KEY to a Watchtower API key with the read scope")
     try:
-        printers = parse_printers(os.environ.get("PRINTERS", ""))
+        printers = read_printers(PRINTERS_FILE)
     except ValueError as err:
-        raise SystemExit(f"PRINTERS: {err}") from err
+        raise SystemExit(f"{PRINTERS_FILE}: {err}") from err
     verify_tls = os.environ.get("WATCHTOWER_VERIFY_TLS", "true").strip().lower() != "false"
     if not verify_tls:
         log.warning("Watchtower's TLS certificate is not being checked")
