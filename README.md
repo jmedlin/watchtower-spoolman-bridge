@@ -29,6 +29,34 @@ If the printer already uses a real Spoolman server, this replaces it. A slot tha
 is linked to a spool number there will show Watchtower's spool with that number,
 so link the slots again.
 
+## Set the active spool from Watchtower
+
+Watchtower's API says that a spool is loaded, but not on which printer. The
+bridge can work that out if you put the printer's name in the spool's location.
+This is for printers that hold one spool, not for multi-spool systems.
+
+List the printers in `PRINTERS`, with the address of each one's Moonraker:
+
+```
+PRINTERS=Trident=http://192.0.2.20:7125,Switchwire=http://192.0.2.21:7125
+```
+
+Each of them must use this bridge as its Spoolman server. Then, in Watchtower:
+
+- **To load a spool,** load it on the printer and set its location to the
+  printer's name. Case and spacing do not matter. Within about 10 seconds it is
+  the active spool in Moonraker and HelixScreen.
+- **To unload it,** unload it or change its location. The printer's active spool
+  is cleared.
+
+The bridge only acts when Watchtower's assignment changes, so a spool you pick on
+the printer stays until then. If two loaded spools have the same printer as their
+location, it changes nothing until you fix one. The log says what it did and why.
+
+Moonraker has to trust the machine running the bridge. Its default config trusts
+the local network; see `trusted_clients` in `moonraker.conf` if the log says that
+Moonraker answered 401.
+
 ## What works
 
 - Browsing, searching and filtering spools by location
@@ -47,7 +75,8 @@ Spools marked empty or scrapped in Watchtower are treated as archived.
   weights will not go down as you print.
 - **Watchtower is not told which spool is loaded.** Its API has no way to set
   that. Putting a spool in a slot in HelixScreen changes nothing in Watchtower,
-  so load the same spool there too, or it may deduct from the wrong one.
+  so load the same spool there too, or it may deduct from the wrong one. The
+  other direction works, see above.
 - **Temperatures are not sent**, because Watchtower's API has none. HelixScreen
   uses its own for the material.
 - **NFC tags** stored in Watchtower are not looked up.

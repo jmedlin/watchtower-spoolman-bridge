@@ -2,6 +2,9 @@
 
 Moonraker, and through it HelixScreen, talks to this service as if it were
 Spoolman. Every answer comes from Watchtower's GET /api/public/v1/spools.
+
+It can also set the active spool on printers: a spool that is loaded in
+Watchtower, and whose location is a printer's name, becomes that printer's.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import math
 import os
 import time
 import weakref
+from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -26,6 +30,7 @@ log = logging.getLogger("bridge")
 # cannot store them, so it reports a version from before they existed and
 # HelixScreen keeps its tag pairings on the printer instead.
 SPOOLMAN_VERSION = "0.22.1"
+DB_TYPE = "watchtower"
 
 # Spoolman requires a density. PLA's is used when Watchtower has none.
 FALLBACK_DENSITY = 1.24
@@ -60,6 +65,11 @@ def number(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return float(value) if math.isfinite(value) else None
+
+
+def place_key(name: str) -> str:
+    """Locations are typed by hand, so case and spacing do not count."""
+    return " ".join(name.casefold().split())
 
 
 def to_vendor(name: str) -> dict:
@@ -156,6 +166,7 @@ class Watchtower:
         self._lock = asyncio.Lock()
         self._session: aiohttp.ClientSession | None = None
         self._spools: dict[int, dict] = {}
+        self._loaded: dict[str, list[int]] = {}
         self._error: UpstreamError | None = None
         self._fetched_at = -math.inf
 
@@ -187,10 +198,20 @@ class Watchtower:
         found = (await self.spools()).get(spool_id)
         return found or (await self.spools(max_age=2)).get(spool_id)
 
+    async def loaded(self, max_age: float) -> dict[str, list[int]]:
+        """The ids of the spools in use, by place_key of their location."""
+        await self.spools(max_age)
+        return self._loaded
+
     async def _refresh(self) -> None:
         previous = self._error
         try:
-            self._spools = {s["id"]: to_spool(s) for s in await self._fetch()}
+            spools = await self._fetch()
+            self._spools = {s["id"]: to_spool(s) for s in spools}
+            self._loaded = {}
+            for s in spools:
+                if s.get("status") == "in_use":
+                    self._loaded.setdefault(place_key(text(s.get("location"))), []).append(s["id"])
             self._error = None
         except UpstreamError as err:
             self._error = err
@@ -233,6 +254,138 @@ class Watchtower:
         ):
             raise UpstreamError("Watchtower sent an unexpected answer")
         return spools
+
+
+# Active spool sync
+
+
+class SyncProblem(Exception):
+    """Why a printer's active spool was left alone."""
+
+
+class PrinterSync:
+    """Sets each printer's active spool to the one Watchtower has loaded there.
+
+    Only a change in Watchtower is passed on, so a spool picked on the printer
+    stays until Watchtower's assignment changes again.
+    """
+
+    INTERVAL = 5
+
+    def __init__(self, watchtower: Watchtower, printers: dict[str, str]):
+        self._watchtower = watchtower
+        self._printers = printers
+        # Per printer: the assignment when the bridge started, the last one that
+        # was dealt with, and the last problem logged.
+        self._initial: dict[str, int | None] = {}
+        self._done: dict[str, int | None] = {}
+        self._problems: dict[str, str] = {}
+
+    async def run(self) -> None:
+        # Not Watchtower's session, which sends the API key with every request.
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            while True:
+                try:
+                    await self.check(session)
+                except Exception:
+                    log.exception("Printer sync failed, trying again")
+                await asyncio.sleep(self.INTERVAL)
+
+    async def check(self, session: aiohttp.ClientSession) -> None:
+        try:
+            loaded = await self._watchtower.loaded(max_age=self.INTERVAL - 1)
+        except UpstreamError:
+            return  # Not knowing is different from nothing being loaded.
+        await asyncio.gather(
+            *(
+                self._check_printer(session, name, url, loaded.get(place_key(name), []))
+                for name, url in self._printers.items()
+            )
+        )
+
+    async def _check_printer(
+        self, session: aiohttp.ClientSession, name: str, url: str, spool_ids: list[int]
+    ) -> None:
+        problem = ""
+        try:
+            if len(spool_ids) > 1:
+                listed = ", ".join(map(str, sorted(spool_ids)))
+                raise SyncProblem(f"spools {listed} are all loaded there, so none was chosen")
+            wanted = spool_ids[0] if spool_ids else None
+            self._initial.setdefault(name, wanted)
+            if name not in self._done or self._done[name] != wanted:
+                await self._apply(session, name, url, wanted)
+                self._done[name] = wanted
+        except SyncProblem as err:
+            problem = str(err)
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            problem = f"no usable answer from Moonraker at {url}, trying again"
+        if problem and problem != self._problems.get(name):
+            log.warning("%s: %s", name, problem)
+        self._problems[name] = problem
+
+    async def _apply(
+        self, session: aiohttp.ClientSession, name: str, url: str, wanted: int | None
+    ) -> None:
+        previous = self._done.get(name, self._initial[name])
+        # After a restart nobody knows whether the printer's spool was picked on
+        # purpose, so an assignment that was already there only fills a gap.
+        starting = name not in self._done and wanted == previous
+        if starting and wanted is None:
+            return
+
+        # Spool numbers only mean the same thing if this printer uses this bridge.
+        info = await self._ask(
+            session,
+            "POST",
+            f"{url}/server/spoolman/proxy",
+            {"request_method": "GET", "path": "/v1/info"},
+        )
+        if not isinstance(info, dict) or info.get("db_type") != DB_TYPE:
+            raise SyncProblem("its Moonraker uses another Spoolman server, not this bridge")
+
+        endpoint = f"{url}/server/spoolman/spool_id"
+        active = (await self._ask(session, "GET", endpoint)).get("spool_id")
+        if active == wanted:
+            return
+        if starting and active is not None:
+            log.info("%s: keeping spool %s, which was already active", name, active)
+            return
+        if wanted is None and active != previous:
+            return  # Another spool was picked on the printer since.
+        # Moonraker clears the active spool when no id is sent.
+        await self._ask(session, "POST", endpoint, {"spool_id": wanted} if wanted else {})
+        log.info("%s: active spool is now %s", name, wanted or "none")
+
+    @staticmethod
+    async def _ask(
+        session: aiohttp.ClientSession, method: str, url: str, body: dict | None = None
+    ) -> Any:
+        async with session.request(method, url, json=body, allow_redirects=False) as response:
+            if response.status == 404:
+                raise SyncProblem("its Moonraker has no Spoolman set up")
+            if response.status == 503:
+                raise SyncProblem("its Moonraker is not connected to this bridge")
+            if response.status != 200:
+                raise SyncProblem(f"its Moonraker answered {response.status}")
+            answer = await response.json()
+        if not isinstance(answer, dict) or "result" not in answer:
+            raise ValueError("no result")
+        return answer["result"]
+
+
+def parse_printers(setting: str) -> dict[str, str]:
+    """Reads "Trident=http://192.0.2.20:7125, Switchwire=http://192.0.2.21:7125"."""
+    printers: dict[str, str] = {}
+    for entry in filter(None, (part.strip() for part in setting.split(","))):
+        name, _, url = (part.strip() for part in entry.partition("="))
+        parts = urlsplit(url)
+        if not name or parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError(f"{entry!r} is not in the form Name=http://address:7125")
+        if place_key(name) in map(place_key, printers):
+            raise ValueError(f"{name!r} is listed twice")
+        printers[name] = url.rstrip("/")
+    return printers
 
 
 # Spoolman HTTP API
@@ -306,7 +459,7 @@ async def health(request: web.Request) -> web.Response:
 
 @routes.get("/api/v1/info")
 async def info(_request: web.Request) -> web.Response:
-    return web.json_response({"version": SPOOLMAN_VERSION, "db_type": "watchtower"})
+    return web.json_response({"version": SPOOLMAN_VERSION, "db_type": DB_TYPE})
 
 
 @routes.get("/api/v1/spool")
@@ -405,25 +558,30 @@ async def anything_else(request: web.Request) -> web.Response:
 # Startup
 
 
-def make_app(watchtower: Watchtower, currency_code: str = "") -> web.Application:
+def make_app(
+    watchtower: Watchtower, currency_code: str = "", printers: dict[str, str] | None = None
+) -> web.Application:
     app = web.Application(middlewares=[errors])
     app[WATCHTOWER] = watchtower
     app[SOCKETS] = weakref.WeakSet()
     app[CURRENCY] = currency_code
 
-    async def on_startup(_app: web.Application) -> None:
+    async def running(_app: web.Application):
         await watchtower.start()
+        sync = asyncio.create_task(PrinterSync(watchtower, printers).run()) if printers else None
+        yield
+        if sync:
+            sync.cancel()
+            with suppress(asyncio.CancelledError):
+                await sync
+        await watchtower.close()
 
     async def on_shutdown(app: web.Application) -> None:
         for socket in set(app[SOCKETS]):
             await socket.close(code=WSCloseCode.GOING_AWAY, message=b"Bridge stopping")
 
-    async def on_cleanup(_app: web.Application) -> None:
-        await watchtower.close()
-
-    app.on_startup.append(on_startup)
+    app.cleanup_ctx.append(running)
     app.on_shutdown.append(on_shutdown)
-    app.on_cleanup.append(on_cleanup)
     app.add_routes(routes)
     return app
 
@@ -436,14 +594,20 @@ def main() -> None:
         raise SystemExit("Set WATCHTOWER_URL to Watchtower's address, such as https://192.0.2.10")
     if not api_key:
         raise SystemExit("Set WATCHTOWER_API_KEY to a Watchtower API key with the read scope")
+    try:
+        printers = parse_printers(os.environ.get("PRINTERS", ""))
+    except ValueError as err:
+        raise SystemExit(f"PRINTERS: {err}") from err
     verify_tls = os.environ.get("WATCHTOWER_VERIFY_TLS", "true").strip().lower() != "false"
     if not verify_tls:
         log.warning("Watchtower's TLS certificate is not being checked")
 
     watchtower = Watchtower(url, api_key, verify_tls=verify_tls)
-    app = make_app(watchtower, os.environ.get("CURRENCY", "").strip().upper())
+    app = make_app(watchtower, os.environ.get("CURRENCY", "").strip().upper(), printers)
     port = int(os.environ.get("PORT", "7912"))
     log.info("Serving Watchtower's spools as Spoolman on port %d", port)
+    if printers:
+        log.info("Setting the active spool on %s", ", ".join(printers))
     web.run_app(app, port=port, access_log=None, print=None, shutdown_timeout=5)
 
 
